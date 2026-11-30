@@ -18,6 +18,15 @@ diagnostic, not a CIL method; the recoverable part with the replay memory alone 
 Per-modality representation forgetting (EAML image / text, LayoutLMv3 text / visual) shows which branch loses the
 information. A class bootstrap gives 95 % intervals of every forgetting value.
 
+Probe floor (run frozen_base): the probe is refitted on all known classes at every step, so an old class can lose
+probe accuracy only because a similar new class arrives, even if its features do not change. frozen_base applies
+the same probe and NCM to the base model's features (step0.pt, extracted with --train_classes all and test_unseen)
+at every step, with the known classes of the trained runs' steps and the same documents; it has no own classifier,
+so only representation is defined. Its probe forgetting is what the growing label space alone costs. Every run's
+probe forgetting is also reported beyond this floor, as the per-class difference to frozen_base (beyond_floor for
+the joint feature, with class-bootstrap interval; beyond_floor_<modality> per modality). frozen_base is computed
+once per backbone (the base model is shared by all seeds) and listed as seed 42.
+
 Feature folders: <root>/<backbone>/step0.pt (base model) and <root>/<backbone>/<run>/step<k>.pt (seed 42), or
 <root>/<backbone>/<run>/seed<N>/step<k>.pt (other seeds; --seeds 42 1 2).
 Outputs in --out: forgetting_classes.csv (per class), forgetting_decomposition.csv (per run x seed x step),
@@ -42,6 +51,7 @@ from sklearn.preprocessing import StandardScaler
 JOINT = {"eaml": "fused", "llmv3": "cls", "llmv3hf": "cls"}
 RUNS = ["finetune_std", "noevm_std", "noevm_kd", "evm_std", "evm_kd", "ievm_std", "evmood_std",
         "evmood_std_energygrad"]
+FLOOR = "frozen_base"
 N_BOOT = 1000
 
 
@@ -58,6 +68,28 @@ def load(path):
                      np.asarray(te["labels"], dtype=object), np.asarray(te["logits"], dtype=np.float32))}
 
 
+def frozen_steps(path, known_by_step):
+    """The base model's features as the steps of a run that never trains: step k holds the known classes of step k
+    of the trained runs, with their training documents (train split of all classes) and test documents
+    (test_seen + test_unseen, the same documents as the trained runs' test_seen); no logits."""
+    S = torch.load(path, map_location="cpu", weights_only=False)["splits"]
+    tests = [S[s] for s in ("test_seen", "test_unseen") if s in S]
+    tr_y = np.asarray(S["train"]["labels"], dtype=object)
+    te_y = np.concatenate([np.asarray(t["labels"], dtype=object) for t in tests])
+    trf = {m: np.asarray(v, dtype=np.float32) for m, v in S["train"]["features"].items()}
+    tef = {m: np.concatenate([np.asarray(t["features"][m], dtype=np.float32) for t in tests]) for m in trf}
+    missing = sorted(set().union(*map(set, known_by_step.values())) - (set(tr_y) & set(te_y)))
+    if missing:
+        raise ValueError(f"{path}: no training or test features of {missing}; "
+                         "extract the base model with --train_classes all (run_drift_features.sh)")
+    steps = {}
+    for k, known in sorted(known_by_step.items()):
+        a, b = np.isin(tr_y, known), np.isin(te_y, known)
+        steps[k] = {"known": list(known), "train": ({m: v[a] for m, v in trf.items()}, tr_y[a]),
+                    "test": ({m: v[b] for m, v in tef.items()}, te_y[b], None)}
+    return steps
+
+
 def per_class(pred, labels, classes):
     return {c: float(np.mean(pred[labels == c] == c)) for c in classes if np.any(labels == c)}
 
@@ -66,7 +98,7 @@ def readouts(step, joint):
     """{(readout, modality): {class: accuracy}} of one step."""
     known = np.asarray(step["known"], dtype=object)
     (trf, try_), (tef, tey, logits) = step["train"], step["test"]
-    out = {("clf", joint): per_class(known[logits.argmax(1)], tey, known)}
+    out = {} if logits is None else {("clf", joint): per_class(known[logits.argmax(1)], tey, known)}
     for m in trf:
         sc = StandardScaler().fit(trf[m])
         lr = LogisticRegression(max_iter=2000, C=1.0).fit(sc.transform(trf[m]), try_)
@@ -106,23 +138,35 @@ def analyse(backbone, run, steps):
 
 def decompose(classes):
     rng = np.random.default_rng(0)
+    fl = classes[(classes.run == FLOOR) & (classes.readout == "probe")]
+    floor = {key: g.set_index("cls")["forgetting"] for key, g in fl.groupby(["backbone", "step", "modality"])}
     rows = []
     for (b, run, seed, k), g in classes.groupby(["backbone", "run", "seed", "step"]):
         joint = JOINT[b]
         f = lambda r, m: g[(g.readout == r) & (g.modality == m)].set_index("cls")["forgetting"]
         tot, rep = f("clf", joint), f("probe", joint)
-        common = tot.index.intersection(rep.index)
+        common = rep.index if run == FLOOR else tot.index.intersection(rep.index)   # frozen_base: no own classifier
         row = dict(backbone=b, run=run, seed=seed, step=k, n_old=len(common))
-        for name, x in [("total", tot[common]), ("representation", rep[common]),
-                        ("readout", tot[common] - rep[common])]:
+        for name, x in [("total", tot.reindex(common)), ("representation", rep[common]),
+                        ("readout", tot.reindex(common) - rep[common])]:
             row[name] = float(x.mean())
-            row[f"{name}_lo"], row[f"{name}_hi"] = boot_ci(x.values, rng)
+            row[f"{name}_lo"], row[f"{name}_hi"] = boot_ci(x.dropna().values, rng)
         row["readout_share"] = row["readout"] / row["total"] if row["total"] > 0.01 else float("nan")
         for m in sorted(g.modality.unique()):
             p, n = f("probe", m), f("ncm", m)
             row[f"repr_{m}"] = float(p.mean())
             row[f"repr_{m}_lo"], row[f"repr_{m}_hi"] = boot_ci(p.values, rng)
             row[f"ncm_{m}"] = float(n.mean())
+        if run != FLOOR:                          # probe forgetting beyond the frozen floor, per class (paired)
+            for m in sorted(g.modality.unique()):
+                if (b, k, m) not in floor:
+                    continue
+                p = f("probe", m)
+                d = (p - floor[(b, k, m)]).dropna()
+                name = "beyond_floor" if m == joint else f"beyond_floor_{m}"
+                row[name] = float(d.mean())
+                if m == joint:
+                    row[f"{name}_lo"], row[f"{name}_hi"] = boot_ci(d.values, rng)
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -149,6 +193,28 @@ def markdown_seeds(summ):
             v = lambda n: pc(r[f"{n}_mean"], r[f"{n}_std"])
             lines.append(f"| {r.run} | {r.step} | {r.n_seeds} | {v('total')} | {v('representation')} | "
                          f"{v('readout')} | " + " | ".join(v(f"repr_{m}") for m in mods) + " |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def markdown_floor(summ):
+    if "beyond_floor_mean" not in summ:
+        return ""
+    pc = lambda m, s: "-" if pd.isna(m) else f"{100 * m:.1f}" + ("" if pd.isna(s) else f" ± {100 * s:.1f}")
+    lines = ["", "# Probe forgetting beyond the frozen floor (mean ± std over seeds)", "",
+             f"floor = probe forgetting of {FLOOR} (the base model's features at every step: what the growing label "
+             "space alone costs); beyond floor = the run's probe forgetting minus the floor, per class.", ""]
+    for b, g in summ.groupby("backbone"):
+        fl = g[g.run == FLOOR].set_index("step")
+        mods = sorted(c[13:-5] for c in g.columns if c.startswith("beyond_floor_") and c.endswith("_mean")
+                      and c != "beyond_floor_mean" and g[c].notna().any())
+        lines += [f"## {b}", "", f"| run | step | seeds | floor {JOINT[b]} | beyond floor {JOINT[b]} | "
+                  + " | ".join(f"floor {m} | beyond floor {m}" for m in mods) + " |", "|" + "---|" * (5 + 2 * len(mods))]
+        for _, r in g[g.run != FLOOR].sort_values(["run", "step"]).iterrows():
+            f = lambda m: pc(fl[f"repr_{m}_mean"].get(r.step, np.nan), np.nan)
+            v = lambda n: pc(r[f"{n}_mean"], r[f"{n}_std"])
+            lines.append(f"| {r.run} | {r.step} | {r.n_seeds} | {f(JOINT[b])} | {v('beyond_floor')} | "
+                         + " | ".join(f"{f(m)} | {v(f'beyond_floor_{m}')}" for m in mods) + " |")
         lines.append("")
     return "\n".join(lines)
 
@@ -182,7 +248,11 @@ def figure(summ, out):
     bbs = sorted(last.backbone.unique())
     fig, axes = plt.subplots(1, len(bbs), figsize=(6 * len(bbs), 3.8), squeeze=False)
     for ax, b in zip(axes[0], bbs):
-        g = last[last.backbone == b].sort_values("total")
+        fl = last[(last.backbone == b) & (last.run == FLOOR)]
+        if len(fl):                               # the floor at its last step (all runs end at the same step)
+            ax.axhline(100 * fl.representation.iloc[0], color="k", ls="--", lw=1,
+                       label=f"probe floor ({FLOOR}, step {fl.step.iloc[0]})")
+        g = last[(last.backbone == b) & (last.run != FLOOR)].sort_values("total")
         x = np.arange(len(g))
         ax.bar(x, 100 * g.representation, label="representation", color="#4c72b0")
         ax.bar(x, 100 * g.readout, bottom=100 * g.representation.clip(lower=0), label="readout (classifier)",
@@ -208,8 +278,9 @@ def main():
     args = ap.parse_args()
     rows = []
     for b in args.backbones:
+      known_by_step = {}                              # the class order of the trained runs, for frozen_base
+      p0 = os.path.join(args.root, b, "step0.pt")
       for seed in args.seeds:
-        p0 = os.path.join(args.root, b, "step0.pt")
         if not os.path.exists(p0):
             print(f"[skip] {b}: no {p0}")
             continue
@@ -221,8 +292,15 @@ def main():
                 print(f"[skip] {b}/{run}/seed{seed}: no steps in {folder}")
                 continue
             steps = {0: s0, **{k: load(f) for k, f in sorted(files.items())}}
+            for k, s in steps.items():
+                if known_by_step.setdefault(k, s["known"]) != s["known"]:
+                    sys.exit(f"{b}/{run}/seed{seed} step {k}: other classes than the earlier runs; "
+                             "the frozen floor needs one class order")
             rows += [dict(r, seed=seed) for r in analyse(b, run, steps)]
             print(f"{b}/{run}/seed{seed}: steps {sorted(files)}", flush=True)
+      if len(known_by_step) > 1:                      # the base model is shared by all seeds: once, as seed 42
+          rows += [dict(r, seed=42) for r in analyse(b, FLOOR, frozen_steps(p0, known_by_step))]
+          print(f"{b}/{FLOOR}: steps {sorted(known_by_step)[1:]}", flush=True)
     if not rows:
         sys.exit("no feature files found")
     classes = pd.DataFrame(rows)
@@ -233,7 +311,7 @@ def main():
     dec.to_csv(os.path.join(args.out, "forgetting_decomposition.csv"), index=False)
     summ.to_csv(os.path.join(args.out, "forgetting_summary.csv"), index=False)
     with open(os.path.join(args.out, "forgetting_decomposition.md"), "w") as f:
-        f.write(markdown(dec) + markdown_seeds(summ))
+        f.write(markdown(dec) + markdown_seeds(summ) + markdown_floor(summ))
     figure(summ, args.out)
     print(f"-> {args.out}/forgetting_decomposition.md")
 
